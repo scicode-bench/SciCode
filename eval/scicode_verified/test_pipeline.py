@@ -4,6 +4,9 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -59,6 +62,51 @@ class RequestTests(unittest.TestCase):
         a['workers_per_round'] = 1
         self.assertTrue(pipeline.generation_compatible(a, b))
         self.assertFalse(pipeline.generation_compatible(a, dict(b, temperature=0.5)))
+
+
+class GradingIsolationTests(unittest.TestCase):
+    def test_grading_error_excludes_verdict_and_keeps_later_problems_running(self):
+        def grade(config, code, cases, step, directory, stop):
+            if step == "33.1":
+                raise RuntimeError("injected grader exception")
+            return {"step_id": step, "passed": True}
+
+        upstream = SimpleNamespace(
+            SKIP=set(), build_prompt=lambda *args: "test prompt", extract_code=lambda text: text,
+        )
+        problems = [
+            {"problem_id": problem, "required_dependencies": "", "sub_steps": [
+                {"step_number": f"{problem}.{step}", "test_cases": []} for step in range(1, 4)
+            ]}
+            for problem in range(33, 38)
+        ]
+        response = {"content": "pass", "reasoning_content": None, "finish_reason": "stop", "usage": {}}
+        with (
+            tempfile.TemporaryDirectory() as output,
+            mock.patch.object(pipeline, "verify_config"),
+            mock.patch.object(pipeline, "generate", return_value=response),
+            mock.patch.object(pipeline, "grade_step", side_effect=grade),
+        ):
+            config = {
+                "output": output, "model": {"name": "test", "api_key_env": "FAKE_TEST_KEY"},
+                "benchmark": {"with_background": True}, "grading": {"workers_per_round": 1},
+                "generation": {"workers_per_round": 1, "stop_on_api_error": False},
+                "_config_digest": "test",
+            }
+            stop = threading.Event()
+            result = pipeline.run_round(config, upstream, problems, 1, stop)
+            error = json.loads((Path(output) / "errors/round_1/grading_33.1.json").read_text())
+            self.assertEqual(error["error_message"], "injected grader exception")
+            self.assertFalse(list(Path(output).rglob("33.1.score.json")))
+        self.assertFalse(stop.is_set())
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["steps_total"], 14)
+        self.assertEqual(result["incomplete"], [
+            {"problem_id": "33", "step": "33.1", "phase": "grading", "error": "RuntimeError"}
+        ])
+        scores = {row["problem_id"]: row for row in result["results"]}
+        self.assertIsNone(scores["33"]["problem_correct"])
+        self.assertTrue(all(scores[str(i)]["n_steps_scored"] == 3 for i in range(34, 38)))
 
 
 if __name__ == '__main__':

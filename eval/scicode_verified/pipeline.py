@@ -530,9 +530,10 @@ def _grade_step_locked(config: dict[str, Any], code: str, cases: list[str], step
                     stdout, stderr = proc.communicate()
                     timed_out = True
                 elapsed = round(time.monotonic() - start, 3)
-                if not timed_out and (stderr.startswith("bwrap:") or proc.returncode in {-9, 137}
-                                      or "MemoryError" in stderr):
+                if not timed_out and stderr.startswith("bwrap:"):
                     raise InfrastructureError(f"Grading infrastructure failure in {label}")
+                if not timed_out and (proc.returncode in {-9, 137} or "MemoryError" in stderr):
+                    raise RuntimeError(f"Grading subprocess failed in {label} (exit {proc.returncode})")
                 result = {"passed": not timed_out and proc.returncode == 0, "timeout": timed_out,
                           "duration_seconds": elapsed, "cpu": cpu, "returncode": proc.returncode,
                           "stdout_tail": stdout[-4000:], "stderr_tail": stderr[-4000:]}
@@ -641,9 +642,10 @@ def run_problem(config: dict[str, Any], upstream: Any, problem: dict[str, Any], 
             def signal_failure(f: concurrent.futures.Future, failed_step: str = step_id) -> None:
                 if not f.cancelled() and f.exception() is not None:
                     record_failure(config, round_no, "grading", failed_step, f.exception())
-                    stop.set()
+                    if isinstance(f.exception(), (InfrastructureError, OSError)):
+                        stop.set()
             future.add_done_callback(signal_failure)
-            futures.append(future)
+            futures.append((step_id, future))
     return {"problem_id": pid, "futures": futures, "usages": usages}
 
 
@@ -666,15 +668,29 @@ def run_round(config: dict[str, Any], upstream: Any, problems: list[dict[str, An
                     stop.set()
                     raise
         results = []
+        incomplete = []
         for item in generated:
-            steps = [future.result() for future in item["futures"]]
-            results.append({"problem_id": item["problem_id"], "steps": steps, "n_steps_scored": len(steps),
+            problem_id = item["problem_id"]
+            if item.get("incomplete_step"):
+                incomplete.append({"problem_id": problem_id, "step": item["incomplete_step"],
+                                   "phase": "generation", "error": item["error"]})
+            steps, grading_errors = [], []
+            for step_id, future in item["futures"]:
+                try:
+                    steps.append(future.result())
+                except (InfrastructureError, OSError):
+                    raise
+                except Exception as exc:
+                    record = {"problem_id": problem_id, "step": step_id, "phase": "grading",
+                              "error": type(exc).__name__}
+                    incomplete.append(record)
+                    grading_errors.append(record)
+            correct = bool(steps) and all(step["passed"] for step in steps)
+            results.append({"problem_id": problem_id, "steps": steps, "n_steps_scored": len(steps),
                             "n_steps_ok": sum(step["passed"] for step in steps),
-                            "problem_correct": bool(steps) and all(step["passed"] for step in steps),
-                            "usages": item["usages"]})
+                            "problem_correct": None if grading_errors or item.get("incomplete_step") else correct,
+                            "grading_errors": grading_errors, "usages": item["usages"]})
     scored = sum(p["n_steps_scored"] for p in results)
-    incomplete = [{"problem_id": x["problem_id"], "step": x["incomplete_step"], "error": x["error"]}
-                  for x in generated if x.get("incomplete_step")]
     if incomplete:
         result = {"round": number, "status": "incomplete", "incomplete": incomplete,
                   "problems": len(results), "steps_total": scored,
